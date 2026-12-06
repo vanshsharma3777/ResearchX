@@ -1,61 +1,58 @@
-import { Budget } from "../lib/rlm/budget";
+import "dotenv/config";
+import { desc, eq } from "drizzle-orm";
+import { db } from "../db";
+import { documents, researchRuns, runEvents } from "../db/schema";
+import { makePlan } from "../lib/planner/plan";
+import { runRlm } from "../lib/rlm/engine";
 
-let failures = 0;
+// Usage: bun run scripts/test-rlm.ts "question" [--limit 20]
+async function main() {
+  const args = process.argv.slice(2);
+  const li = args.indexOf("--limit");
+  const limit = li >= 0 ? Number(args[li + 1]) : 20;
+  const question =
+    args.filter((a, i) => a !== "--limit" && i !== li + 1).join(" ").trim() ||
+    "What is retrieval-augmented generation and what are its limitations?";
 
-function check(label: string, ok: boolean) {
-  console.log(`${ok ? "OK     " : "PROBLEM"} ${label}`);
-  if (!ok) failures++;
+  const rows = await db.select({ id: documents.id }).from(documents).orderBy(desc(documents.id)).limit(limit);
+  const docIds = rows.map((r) => r.id).reverse();
+
+  const plan = await makePlan(question);
+  const [run] = await db.insert(researchRuns).values({ question, plan }).returning();
+  console.log("Question:", question);
+  console.log("Run:", run.id, "| docs:", docIds.length, "| subQuestions:", plan.subQuestions.length);
+
+  const t = Date.now();
+  const result = await runRlm({
+    runId: run.id,
+    question,
+    subQuestions: plan.subQuestions,
+    docIds,
+  });
+
+  console.log("\n" + "=".repeat(8) + " NOTES " + "=".repeat(8));
+  result.notes.forEach((n, i) => {
+    const ids = n.sourceRefs?.map((r) => r.documentId).join(",") ?? "-";
+    console.log(`\n${i + 1}. [${n.key}] (docs ${ids})\n   ${n.text}`);
+  });
+
+  const distinct = new Set(result.notes.flatMap((n) => n.sourceRefs?.map((r) => r.documentId) ?? []));
+  console.log("\n" + "=".repeat(8) + " STATS " + "=".repeat(8));
+  console.log({
+    stopReason: result.stopReason,
+    detail: result.detail,
+    notes: result.notes.length,
+    distinctDocsCited: distinct.size,
+    ...result.stats,
+    totalMs: Date.now() - t,
+  });
+
+  const events = await db.select().from(runEvents).where(eq(runEvents.runId, run.id));
+  console.log("run_events rows:", events.length, "(view them in Drizzle Studio)");
+  process.exit(0);
 }
 
-// 1. steps
-{
-  const b = new Budget({ maxSteps: 2 });
-  check("fresh budget is not exceeded", b.exceeded() === null);
-  b.addStep();
-  check("1 of 2 steps: not exceeded", b.exceeded() === null);
-  b.addStep();
-  const r = b.exceeded();
-  check(`2 of 2 steps: exceeded (${r})`, typeof r === "string");
-  check("remainingSteps is 0", b.remainingSteps() === 0);
-}
-
-// 2. tokens
-{
-  const b = new Budget({ maxTokens: 100 });
-  b.addTokens({ inputTokens: 60, outputTokens: 30 });
-  check("90 of 100 tokens: not exceeded", b.exceeded() === null);
-  b.addTokens({ inputTokens: 10 });
-  check(`100 of 100 tokens: exceeded (${b.exceeded()})`, typeof b.exceeded() === "string");
-  b.addTokens(undefined);
-  check("addTokens(undefined) does not break", b.tokens === 100);
-}
-
-// 3. sub-calls
-{
-  const b = new Budget({ maxSubCalls: 3 });
-  b.addSubCalls(2);
-  check("canSubCall(2) is false with 1 left", b.canSubCall(2) === false);
-  check("canSubCall(1) is true with 1 left", b.canSubCall(1) === true);
-  check("remainingSubCalls is 1", b.remainingSubCalls() === 1);
-  b.addSubCalls(1);
-  check(`3 of 3 sub-calls: exceeded (${b.exceeded()})`, typeof b.exceeded() === "string");
-}
-
-// 4. time
-{
-  const b = new Budget({ maxMs: 50 });
-  check("time: not exceeded at start", b.exceeded() === null);
-  await new Promise((r) => setTimeout(r, 80));
-  check(`time: exceeded after 80ms (${b.exceeded()})`, typeof b.exceeded() === "string");
-}
-
-// 5. defaults and snapshot
-{
-  const b = new Budget();
-  check("defaults: not exceeded", b.exceeded() === null);
-  const s = b.snapshot();
-  check("snapshot has limits and counters", s.limits.maxSteps === 25 && s.steps === 0);
-}
-
-console.log(failures === 0 ? "\nAll checks passed" : `\n${failures} check(s) failed`);
-process.exit(failures === 0 ? 0 : 1);
+main().catch((e) => {
+  console.error("FAILED:", e instanceof Error ? e.message : e);
+  process.exit(1);
+});

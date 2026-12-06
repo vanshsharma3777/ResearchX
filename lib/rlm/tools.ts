@@ -7,11 +7,12 @@ import { documents, documentSections, runNotes } from "../../db/schema";
 import type { Budget } from "./budget";
 import modelFor from "../llm/client";
 
-const MAX_SECTION_CHARS = 3_000; // what getSection returns to the root model
-const MAX_SUBMODEL_INPUT = 12_000; // what a cheap sub-model may read
+const MAX_SECTION_CHARS = 3_000;
+const MAX_SUBMODEL_INPUT = 12_000;
 const SUB_SYSTEM = `You answer a question using ONLY the text provided.
-If the text does not contain the answer, reply exactly: "Not covered in this text."
-Be concrete: include numbers, names and results when present. Maximum 120 words.`;
+If the text has several "### DOC <id>" blocks, answer separately for each as "DOC <id>: ...".
+If a block does not contain the answer, write "DOC <id>: Not covered."
+Be concrete: include numbers, names, datasets and results. Maximum 70 words per document.`;
 
 export interface ToolContext {
   runId: string;
@@ -19,19 +20,24 @@ export interface ToolContext {
   budget: Budget;
 }
 
+function orQuery(question: string): string {
+  const words = question.toLowerCase().match(/[a-z0-9]{4,}/g) ?? [];
+  return [...new Set(words)].slice(0, 8).join(" | ");
+}
+
 export function createTools(ctx: ToolContext) {
   const allowed = new Set(ctx.docIds);
   const notInRun = (docId: number) => ({ error: `document ${docId} is not in this run` });
 
-  // one cheap-model call over some text; counts against the budget
-  async function subCall(text: string, question: string): Promise<string> {
+  async function subCall(text: string, question: string, maxChars = MAX_SUBMODEL_INPUT): Promise<string> {
     ctx.budget.addSubCalls(1);
     try {
       const { text: answer, usage } = await generateText({
         model: modelFor("cheap"),
         system: SUB_SYSTEM,
-        prompt: `Question: ${question}\n\nText:\n${text.slice(0, MAX_SUBMODEL_INPUT)}`,
-        abortSignal: AbortSignal.timeout(45_000),
+        prompt: `Question: ${question}\n\nText:\n${text.slice(0, maxChars)}`,
+        maxRetries: 6,
+        abortSignal: AbortSignal.timeout(90_000),
       });
       ctx.budget.addTokens(usage);
       return answer.trim();
@@ -40,30 +46,33 @@ export function createTools(ctx: ToolContext) {
     }
   }
 
-  // the section of a document most relevant to a question (falls back to the first real one)
   async function bestSection(docId: number, question: string) {
-    const ranked = await db
-      .select({ heading: documentSections.heading, content: documentSections.content })
-      .from(documentSections)
-      .where(
-        and(
-          eq(documentSections.documentId, docId),
-          sql`to_tsvector('english', ${documentSections.content}) @@ plainto_tsquery('english', ${question})`
-        )
-      )
-      .orderBy(
-        sql`ts_rank(to_tsvector('english', ${documentSections.content}), plainto_tsquery('english', ${question})) desc`
-      )
-      .limit(1);
-    if (ranked[0]) return ranked[0];
+    const q = orQuery(question);
 
-    const first = await db
-      .select({ heading: documentSections.heading, content: documentSections.content })
-      .from(documentSections)
-      .where(eq(documentSections.documentId, docId))
-      .orderBy(asc(documentSections.order))
-      .limit(2);
-    return first[1] ?? first[0] ?? null; // skip the abstract if there is more
+    if (q) {
+       const ranked = await db
+         .select({ heading: documentSections.heading, content: documentSections.content })
+         .from(documentSections)
+         .where(
+           and(
+             eq(documentSections.documentId, docId),
+             sql`to_tsvector('english', ${documentSections.content}) @@ to_tsquery('english', ${q})`
+           )
+         )
+         .orderBy(
+           sql`ts_rank(to_tsvector('english', ${documentSections.content}), to_tsquery('english', ${q})) desc`
+         )
+         .limit(1);
+       if (ranked[0]) return ranked[0];
+     }
+
+     const first = await db
+        .select({ heading: documentSections.heading, content: documentSections.content })
+        .from(documentSections)
+        .where(eq(documentSections.documentId, docId))
+        .orderBy(asc(documentSections.order))
+        .limit(2);
+      return first[1] ?? first[0] ?? null;
   }
 
   return {
@@ -141,7 +150,7 @@ export function createTools(ctx: ToolContext) {
             docId: documentSections.documentId,
             order: documentSections.order,
             heading: documentSections.heading,
-            snippet: sql<string>`ts_headline('english', ${documentSections.content}, plainto_tsquery('english', ${keyword}), 'MaxWords=30,MinWords=15')`,
+            snippet: sql<string>`ts_headline('english', ${documentSections.content}, plainto_tsquery('english', ${keyword}), 'StartSel="[[", StopSel="]]", MaxWords=30, MinWords=15')`,
           })
           .from(documentSections)
           .where(
@@ -155,7 +164,7 @@ export function createTools(ctx: ToolContext) {
           )
           .limit(8);
         if (hits.length === 0) return { error: `no matches for "${keyword}"` };
-        return hits;
+        return hits.map((h) => ({ ...h, snippet: h.snippet.replace(/<\/?b>/g, "") }));
       },
     }),
 
@@ -181,28 +190,27 @@ export function createTools(ctx: ToolContext) {
 
     mapSubModel: tool({
       description:
-        "Ask the SAME question across several documents in parallel. For each document the most relevant section is chosen automatically. Returns one short answer per document.",
+        "Ask ONE question across up to 12 documents in a SINGLE call. The most relevant section of each document is picked automatically. Returns one short answer per document id. Use this for every sub-question.",
       inputSchema: z.object({
         docIds: z.array(z.number().int()).min(1).max(12),
         question: z.string().min(5),
       }),
       execute: async ({ docIds, question }) => {
         const valid = docIds.filter((id) => allowed.has(id));
-        const affordable = valid.slice(0, ctx.budget.remainingSubCalls());
-        if (affordable.length === 0) return { error: "no valid documents or no sub-call budget left" };
+        if (valid.length === 0) return { error: "no valid document ids" };
+        if (!ctx.budget.canSubCall(1)) return { error: "sub-call budget exhausted" };
 
-        const limit = pLimit(3);
-        const answers = await Promise.all(
-          affordable.map((docId) =>
-            limit(async () => {
-              const sec = await bestSection(docId, question);
-              if (!sec) return { docId, answer: "No stored text for this document." };
-              return { docId, heading: sec.heading, answer: await subCall(sec.content, question) };
-            })
-          )
+        const picked = await Promise.all(
+          valid.map(async (id) => ({ id, sec: await bestSection(id, question) }))
         );
-        const skipped = docIds.length - affordable.length;
-        return skipped > 0 ? { answers, note: `${skipped} document(s) skipped (invalid id or budget)` } : { answers };
+        const readable = picked.filter((p) => p.sec);
+        if (readable.length === 0) return { error: "none of these documents have stored text" };
+
+        const blocks = readable.map(
+          (p) => `### DOC ${p.id} (section: ${p.sec!.heading})\n${p.sec!.content.slice(0, 2_500)}`
+        );
+        const answer = await subCall(blocks.join("\n\n"), question, 32_000);
+        return { docsRead: readable.map((p) => p.id), answer };
       },
     }),
 
@@ -215,10 +223,15 @@ export function createTools(ctx: ToolContext) {
         docIds: z.array(z.number().int()).default([]),
       }),
       execute: async ({ key, text, docIds }) => {
-        const refs = docIds.filter((id) => allowed.has(id)).map((documentId) => ({ documentId }));
-        await db.insert(runNotes).values({ runId: ctx.runId, key, text, sourceRefs: refs });
-        return { saved: key };
-      },
+          const refs = docIds.filter((id) => allowed.has(id));
+          if (refs.length < 2) {
+            return { error: "A note must cite at least 2 different documents. ..." };
+          }
+          await db.insert(runNotes).values({
+            runId: ctx.runId, key, text, sourceRefs: refs.map((documentId) => ({ documentId })),
+          });
+          return { saved: key };
+        },
     }),
 
     finish: tool({

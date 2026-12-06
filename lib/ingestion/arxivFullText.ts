@@ -99,12 +99,14 @@ export async function fetchArxivSections(
 
   for (const src of SOURCES) {
     try {
-      const res = await axios.get<string>(src.url(externalId), {
+      const res = await axios.get<ArrayBuffer>(src.url(externalId), {
         headers: { "User-Agent": USER_AGENT },
-        responseType: "text",
+        responseType: "arraybuffer",
         timeout: 20000,
       });
-      const sections = parseSections(res.data);
+      const html = new TextDecoder("utf-8").decode(res.data);
+
+      const sections = parseSections(html);
       if (sections.length >= 2) return { sections, source: src.name };
       errors.push(`${src.name}: page loaded but no sections found`);
     } catch (err) {
