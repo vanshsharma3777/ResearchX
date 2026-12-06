@@ -13,7 +13,24 @@ async function waitForTurn() {
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
   lastRequestAt = Date.now();
 }
+const STOPWORDS = new Set([
+  "a", "an", "and", "the", "of", "for", "with", "in", "on", "to", "is", "are", "by", "from",
+]);
+function buildArxivQuery(raw: string): string {
+  const q = raw.trim();
 
+  const hasSyntax = /(^|\s)(ti|au|abs|all|cat|co|jr|rn|id):|"|\b(AND|OR|ANDNOT)\b/.test(q);
+  if (hasSyntax) return q;
+
+  const words = q
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 1 && !STOPWORDS.has(w));
+
+  if (words.length === 0) return q;
+  return words.map((w) => `all:${w}`).join(" AND ");
+}
 export async function searchArxiv(query: string, limit: number): Promise<SourceResult[]> {
   if (!query || query.trim().length === 0) return [];
   if (!Number.isFinite(limit) || limit < 1) return [];
@@ -22,7 +39,7 @@ export async function searchArxiv(query: string, limit: number): Promise<SourceR
     await waitForTurn();
     const response = await axios.get<string>(`${BASE_URL}/api/query`, {
       params: {
-        search_query: query.trim(),
+       search_query: buildArxivQuery(query),
         start: 0,
         max_results: Math.floor(limit),
         sortBy: "relevance",
