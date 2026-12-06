@@ -12,7 +12,6 @@ export function cleanBlock(s: string): string {
     .join("\n\n");
 }
 
-
 export function chunkSection(section: Section, maxChars: number): Section[] {
   if (section.content.length <= maxChars) return [section];
 
@@ -20,6 +19,7 @@ export function chunkSection(section: Section, maxChars: number): Section[] {
     .split(/\n\s*\n/)
     .map((p) => p.trim())
     .filter(Boolean);
+
 
   const pieces: string[] = [];
   let current = "";

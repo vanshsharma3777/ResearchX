@@ -1,4 +1,3 @@
-// lib/ingestion/saveSections.ts
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { documents, documentSections } from "@/db/schema";
@@ -14,7 +13,6 @@ export async function saveSections(
   }
 
   await db.transaction(async (tx) => {
-    // Clear old sections so a retry replaces them instead of duplicating
     await tx.delete(documentSections).where(eq(documentSections.documentId, documentId));
 
     await tx.insert(documentSections).values(

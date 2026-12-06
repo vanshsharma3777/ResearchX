@@ -1,4 +1,3 @@
-// lib/ingestion/saveDocuments.ts
 import { and, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import { documents } from "@/db/schema";
@@ -8,7 +7,6 @@ import type { StoredDoc } from "./types";
 export async function upsertDocuments(results: SourceResult[]): Promise<StoredDoc[]> {
   if (results.length === 0) return [];
 
-  // 1. Map SourceResult -> documents row
   const rows = results.map((r) => ({
     sourceType: r.sourceType,
     externalId: r.externalId,
@@ -19,7 +17,6 @@ export async function upsertDocuments(results: SourceResult[]): Promise<StoredDo
     summary: r.summary,
   }));
 
-  // 2. Insert new ones; rows that already exist are silently skipped
   await db.insert(documents).values(rows).onConflictDoNothing({
     target: [documents.sourceType, documents.externalId],
   });
