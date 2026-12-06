@@ -10,10 +10,46 @@ const SOURCES = [
   { name: "ar5iv", url: (id: string) => `https://ar5iv.labs.arxiv.org/html/${id}` },
 ];
 
+const BLOCKS = [
+  "p.ltx_p",
+  "table.ltx_equation",
+  "table.ltx_equationgroup",
+  "figure.ltx_table",
+  "figure.ltx_figure",
+].join(", ");
+
+function tableToRows($: cheerio.CheerioAPI, table: any): string {
+  return $(table)
+    .find("tr")
+    .map((_, tr) =>
+      $(tr)
+        .find("th, td")
+        .map((_, c) => cleanText($(c).text()))
+        .get()
+        .filter((t) => t.length > 0)
+        .join(" | ")
+    )
+    .get()
+    .filter((r) => r.length > 0)
+    .join("\n");
+}
+
+function blockToText($: cheerio.CheerioAPI, el: any): string {
+  const node = $(el);
+
+  if (node.is("figure")) {
+    const caption = cleanText(node.find("figcaption").first().text());
+    const tab = node.find("table.ltx_tabular").first();
+    const rows = tab.length ? tableToRows($, tab) : "";
+    return [caption, rows].filter(Boolean).join("\n")
+  }
+  return cleanText(node.text());
+}
+
 function parseSections(html: string): Section[] {
   const $ = cheerio.load(html);
-  $("script, style, nav, .ltx_bibliography, .ltx_page_footer, .ltx_role_footnote").remove();
 
+  $("script, style, nav, .ltx_bibliography, .ltx_page_footer, .ltx_role_footnote").remove();
   $("math").each((_, el) => {
     $(el).replaceWith(` ${$(el).attr("alttext") ?? ""} `);
   });
@@ -23,17 +59,33 @@ function parseSections(html: string): Section[] {
   const abstract = cleanText($(".ltx_abstract p").text());
   if (abstract) sections.push({ heading: "Abstract", order: 0, content: abstract });
 
-  $("section.ltx_section").each((_, el) => {
+  $("section.ltx_section, section.ltx_subsection, section.ltx_subsubsection").each((_, el) => {
     const sec = $(el);
-    const heading = cleanText(sec.children("h2").first().text());
-    const paragraphs = sec
-      .find("p.ltx_p")
-      .map((_, p) => cleanText($(p).text()))
+
+    const own = cleanText(sec.children("h2, h3, h4, h5").first().text());
+    const parents = sec
+      .parents("section.ltx_section, section.ltx_subsection")
+      .map((_, p) => cleanText($(p).children("h2, h3, h4").first().text()))
+      .get()
+      .reverse();
+    const heading = [...parents, own].filter(Boolean).join(" > ");
+
+    const blocks = sec.find(BLOCKS).filter((_, b) => {
+      const node = $(b);
+      if (!node.closest("section").is(el)) return false;
+      if (node.is("p")) return node.closest("figure, table").length === 0;
+      if (node.is("figure")) return node.parent().closest("figure").length === 0;
+      if (node.is("table")) return node.parent().closest("table.ltx_equationgroup, figure").length === 0;
+      return true;
+    });
+
+    const parts = blocks
+      .map((_, b) => blockToText($, b))
       .get()
       .filter((t) => t.length > 0);
 
-    if (heading && paragraphs.length > 0) {
-      sections.push({ heading, order: sections.length, content: paragraphs.join("\n\n") });
+    if (heading && parts.length > 0) {
+      sections.push({ heading, order: sections.length, content: parts.join("\n\n") });
     }
   });
 
